@@ -30,7 +30,7 @@ import { CFG_FILE, DEFAULT_URL, loadCfg, saveCfg, clearCfg, bearer, adminBearer,
 import { groupModels, priceLabel, imageQuote, lockedMark, KIND_ZH } from '../lib/catalog.mjs';
 import { isRemote, localImage, localVideo, bodyTooBig, localAudio, mp4Seconds, answerText } from '../lib/refs.mjs';
 import { createServer } from 'node:http';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { stdin, stdout } from 'node:process';
 
@@ -252,11 +252,11 @@ async function browserLogin(url, { admin = false } = {}) {
 }
 
 // ── 後台（banaverse admin）────────────────────────────────────────────────
-// 讓 Claude 這類 agent 用指令管後台（2026-11-30）。分三級，擋的權威在伺服器（Banaverse 的 core/adminCliPolicy.ts）：
+// 讓 Claude 這類 agent 用指令管後台（2026-11-30）。網頁後台能做的這裡都能做（使用者當天拍板：全部功能都要能做）；
+// 規則的權威在伺服器（Banaverse 的 core/adminCliPolicy.ts）：
 //  · 讀：get，什麼都能讀。
-//  · 改得回來的設定：put／post，只限伺服器白名單（admin policy 列得出來）。一定要 --reason，
-//    預設只預覽（列出改了哪些欄位），加 --yes 才送出——agent 先給使用者看預覽，同意了再送。
-//  · 其餘（加扣點、停用帳號、匯入、寄信、發授權、配對、刪除）：CLI 不做，到後台網頁。
+//  · 改：put／post／delete，一定要 --reason；預設只預覽，加 --yes 才送出——agent 先給使用者看預覽，同意了再送。
+//    收不回來的動作（加扣點、寄信、刪除、停用…）預覽時先標 ⚠，admin actions 列得出全部。
 // 每個請求伺服器都會記稽核紀錄（誰、何時、改了什麼、原因、改之前長怎樣），admin audit 看得到。
 const clock = (ms) => new Date(ms).toLocaleString('zh-TW', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 // Git Bash 會把「/ 開頭的參數」當成路徑改寫成 C:/Program Files/Git/api/…，打出去就變 404。
@@ -281,7 +281,7 @@ async function adminFetch(path, { method = 'GET', body, url, reason = '', _retri
   try { res = await fetch(url + path, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }); }
   catch (e) { fail(`連不到 ${url}${path}（${e.message}）。`); }
   if (res.status === 401 && !_retried) return adminFetch(path, { method, body, url, reason, _retried: true });
-  if (res.status === 401) fail('後台拒絕了這個請求：登入過期、帳號不是管理員，或這個動作只能在後台網頁做（banaverse admin policy 看 CLI 能改哪些）。');
+  if (res.status === 401) fail('後台拒絕了這個請求：登入過期、帳號不是管理員，或修改沒附原因（--reason）。');
   return res;
 }
 
@@ -333,20 +333,31 @@ async function preview(path, body, url) {
   for (const k of changed) console.log(`  ${k}：${show(cur[k])} → ${k in next ? show(next[k]) : '（會被拿掉）'}`);
 }
 
+/** 目錄裡的路徑可能有 :id 動態段（/api/iam/orgs/:id/automation）。 */
+const pathMatches = (pattern, path) => {
+  const a = pattern.split('/'), b = path.split('/');
+  return a.length === b.length && a.every((seg, i) => (seg.startsWith(':') ? !!b[i] : seg === b[i]));
+};
+/** 會逐欄比對現況的端點：改「一份設定」的那幾支。其他是動作（加點、寄信、刪除），預覽就是列出要送什麼。 */
+const DIFFABLE = new Set(['PUT /api/iam/pricing', 'PUT /api/iam/roles', 'PUT /api/iam/groups']);
+
 async function adminWrite(method, rawPath, flags, url) {
   const path = apiPath(rawPath), bare = path.split('?')[0].replace(/\/+$/, '');
   const policy = await adminJson('/api/admin/cli-policy', { url });
-  const w = policy.writes.find((x) => x.method === method && x.path === bare);
-  if (!w) fail(`CLI 不能做這個，請到後台網頁操作：${method} ${bare}\n  CLI 能改的只有：\n${policy.writes.map((x) => `    · ${x.what}（${x.method} ${x.path}）`).join('\n')}`);
+  const a = policy.actions.find((x) => x.method === method && pathMatches(x.path, bare));
   const reason = String(flags.reason ?? '').trim();
-  if (!reason) fail('改設定一定要附原因：--reason "為什麼改"（會記在稽核紀錄）。');
+  if (!reason) fail('後台的每一個修改都要附原因：--reason "為什麼"（會記在稽核紀錄）。');
   if (reason.length > policy.reasonMax) fail(`原因最多 ${policy.reasonMax} 字。`);
-  const body = readData(flags);
-  console.log(`${w.what}（${method} ${bare}）`);
-  await preview(path, body, url);
+  // DELETE 多半只帶 ?query；其他方法一定要有內容
+  let body = method === 'DELETE' && flags.data === undefined ? undefined : readData(flags);
+  if (a?.idempotencyKey && body && typeof body === 'object' && !body[a.idempotencyKey]) body = { ...body, [a.idempotencyKey]: randomUUID() };
+  console.log(`${a ? a.what : '（目錄裡沒有這個動作，照原樣送）'}（${method} ${path}）`);
+  if (a && !a.undoable) console.log('⚠ 這一步送出後收不回來。');
+  if (DIFFABLE.has(`${method} ${bare}`)) await preview(path, body, url);
+  else if (body !== undefined) { console.log('會送出：'); console.log(JSON.stringify(body, null, 2)); }
   if (!flags.yes) { console.log('\n只是預覽，還沒送出。確認沒問題再加 --yes。'); return; }
   const d = await adminJson(path, { method, body, url, reason });
-  console.log('✓ 已送出' + (d && Object.keys(d).length > 1 ? '：' + JSON.stringify(d) : '。'));
+  console.log('✓ 已送出' + (d && Object.keys(d).length > 1 ? '：' + JSON.stringify(d, null, 2) : '。'));
 }
 
 async function cmdAdmin(pos, flags) {
@@ -364,11 +375,13 @@ async function cmdAdmin(pos, flags) {
       console.log(`${me?.email || me?.uid || '（讀不到帳號）'}  後台登入到 ${clock(loadCfg().admin.until)}  ${url}`);
       return;
     }
-    case 'policy': {
+    case 'actions': case 'policy': {
       const p = await adminJson('/api/admin/cli-policy', { url });
-      console.log('CLI 能改的設定（要 --reason，先預覽、加 --yes 才送出）：');
-      for (const w of p.writes) console.log(`  · ${w.what}：banaverse admin ${w.method.toLowerCase()} ${w.path} --data …`);
-      console.log('其餘寫入（加扣點、停用帳號、匯入、寄信、發授權、配對、刪除）只能在後台網頁做。');
+      console.log('後台能做的修改（都要 --reason；先預覽，加 --yes 才送出；⚠＝送出後收不回來）：\n');
+      for (const a of p.actions) {
+        console.log(`${a.undoable ? '  ' : '⚠ '}${a.what}`);
+        console.log(`    banaverse admin ${a.method.toLowerCase()} ${a.path}  帶：${a.shape}`);
+      }
       return;
     }
     case 'audit': {
@@ -389,8 +402,7 @@ async function cmdAdmin(pos, flags) {
       if (type.startsWith('text/')) { console.log(buf.toString('utf8')); return; }
       fail(`回來的是檔案（${type || '未知格式'}），加 --out <檔名> 存下來。`);
     }
-    case 'put': case 'post': return adminWrite(sub.toUpperCase(), pos[1], flags, url);
-    case 'delete': fail('刪除一律到後台網頁做，CLI 不開放。');
+    case 'put': case 'post': case 'delete': return adminWrite(sub.toUpperCase(), pos[1], flags, url);
     default: console.log(ADMIN_HELP); if (sub) process.exitCode = 1;
   }
 }
@@ -400,14 +412,13 @@ const ADMIN_HELP = `banaverse admin — 後台（只有管理員能登入）
   banaverse admin login                              用管理員帳號登入後台（12 小時後要重新登入）
   banaverse admin whoami                             目前登入的管理員與到期時間
   banaverse admin get <路徑> [--out <檔名>]           讀後台資料，例：admin get /api/iam/users
-  banaverse admin put|post <路徑> --data <JSON|@檔案> --reason "為什麼改" [--yes]
-                                                     改設定。不加 --yes 只預覽（列出會變的欄位），加了才送出
-  banaverse admin policy                             CLI 能改哪些設定
+  banaverse admin put|post|delete <路徑> [--data <JSON|@檔案>] --reason "為什麼" [--yes]
+                                                     修改。不加 --yes 只預覽（設定類逐欄列出會變的地方），加了才送出
+  banaverse admin actions                            後台所有能做的修改、要帶什麼、哪些收不回來
   banaverse admin audit [--via cli|web] [--limit N]  稽核紀錄（誰、何時、改了什麼、原因）
   banaverse admin logout                             登出後台（一般登入不受影響）
 
-加扣點、停用帳號、匯入開戶、寄信、發授權、配對主機、刪除，只能在後台網頁做。
-每一個後台請求都會記在稽核紀錄。`;
+後台網頁能做的，這裡都能做。每一個後台請求都會記在稽核紀錄。`;
 
 function cmdLogout() {
   clearCfg();

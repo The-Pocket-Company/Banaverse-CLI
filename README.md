@@ -125,8 +125,8 @@ banaverse generate "…" --yes
 
 - `banaverse admin login` signs in with an admin account. The session is separate from the normal login and **ends 12 hours after sign‑in**; refreshing does not extend it.
 - `admin get <path>` reads anything an admin can read.
-- `admin put|post <path> --data … --reason "…"` changes a setting. Only the settings listed by `admin policy` are allowed, and every change needs a reason. Without `--yes` the command only previews which fields would change.
-- Credits, disabling accounts, imports, emails, licenses, machine pairing and every delete are **refused from the CLI**: do them in the web back office.
+- `admin put|post|delete <path> [--data …] --reason "…"` makes a change. Everything the web back office can do is available here. `admin actions` lists every action, what it takes, and which ones can't be undone.
+- Every change needs a reason. Without `--yes` the command only previews: settings show which fields would change, and actions that can't be undone (credits, emails, deletes, disabling accounts…) are flagged with ⚠.
 - Every admin request from the CLI is recorded in the audit log, including reads and refused requests. Run `banaverse admin audit` to see it.
 
 ## License
