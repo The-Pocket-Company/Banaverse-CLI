@@ -119,6 +119,16 @@ banaverse generate "…" --yes
 - API keys (`bnv_…`, for CI or `--key`) are stored **server‑side as SHA‑256 hashes** and revocable at any time; the CLI never prints your key.
 - `generate` **confirms the credit cost first**. In non‑interactive contexts (pipes, agents) it refuses to spend until you pass `--yes`, so an agent must get your OK before charging.
 
+## Admin (Banaverse staff only)
+
+`banaverse admin` lets an administrator — or an agent working for one — read and change the Banaverse back office from the terminal. Run `banaverse admin` for the full command list.
+
+- `banaverse admin login` signs in with an admin account. The session is separate from the normal login and **ends 12 hours after sign‑in**; refreshing does not extend it.
+- `admin get <path>` reads anything an admin can read.
+- `admin put|post <path> --data … --reason "…"` changes a setting. Only the settings listed by `admin policy` are allowed, and every change needs a reason. Without `--yes` the command only previews which fields would change.
+- Credits, disabling accounts, imports, emails, licenses, machine pairing and every delete are **refused from the CLI**: do them in the web back office.
+- Every admin request from the CLI is recorded in the audit log, including reads and refused requests. Run `banaverse admin audit` to see it.
+
 ## License
 
 [MIT](LICENSE) © The Pocket Company

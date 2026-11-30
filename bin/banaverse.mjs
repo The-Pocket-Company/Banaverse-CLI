@@ -9,6 +9,7 @@
 //   banaverse tool <代號>        用工具處理圖片或影片：prompt、模型、比例是 Banaverse 調好的，你只給圖或影片（與一句答案）
 //   banaverse job <jobId>       取回先前送出的影片、排隊中的圖片或 3D
 //   banaverse logout            清除本機設定
+//   banaverse admin …           後台（管理員）：讀資料、改設定（先預覽、要附原因）、看稽核紀錄
 //
 // 音訊與 3D 只在 MCP（mcp/banaverse-mcp.mjs）與 API：音訊沒有預設模型、3D 只吃特定輸入，
 // 在終端機裡猜模型名不是好體驗。`models` 照樣列出來，讓人知道有、以及去哪裡用。
@@ -22,10 +23,10 @@
 // 相依：零（Node 18+ 內建 fetch / readline / http / crypto）。
 // 專案：https://github.com/The-Pocket-Company/Banaverse-CLI
 // ============================================================================
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve as pathResolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { CFG_FILE, DEFAULT_URL, loadCfg, saveCfg, clearCfg, bearer } from '../lib/auth.mjs';
+import { CFG_FILE, DEFAULT_URL, loadCfg, saveCfg, clearCfg, bearer, adminBearer, ADMIN_SESSION_MS } from '../lib/auth.mjs';
 import { groupModels, priceLabel, imageQuote, lockedMark, KIND_ZH } from '../lib/catalog.mjs';
 import { isRemote, localImage, localVideo, bodyTooBig, localAudio, mp4Seconds, answerText } from '../lib/refs.mjs';
 import { createServer } from 'node:http';
@@ -48,7 +49,7 @@ async function resolved(flags) {
 // 教訓（2026-07-29 實測）：舊版把未知旗標默默當布林，`--ref a.png` 在還沒有 --ref 的版本上
 // 被吞掉、a.png 變成提示詞的一部分，八次生成 40 點全變成無參考的錯圖，全程零錯誤訊息。
 // 拼錯參數的代價不能是「扣了點才發現」。
-const VALUE_FLAGS = new Set(['url', 'key', 'model', 'aspect', 'size', 'out', 'label', 'seconds', 'ref', 'answer', 'fit', 'audio', 'mix']);
+const VALUE_FLAGS = new Set(['url', 'key', 'model', 'aspect', 'size', 'out', 'label', 'seconds', 'ref', 'answer', 'fit', 'audio', 'mix', 'data', 'reason', 'limit', 'via']);
 const REPEATABLE = new Set(['ref', 'video', 'audio']); // 可重複給的旗標 → 收成陣列（多張參考圖、多段影片、聲音）
 const BOOL_FLAGS = new Set(['yes', 'video', 'help', 'h']);
 // --video 一個名字兩種意思：generate 的 --video 是「生成影片」（布林），tool 的 --video <檔案> 是要處理的影片（可重複）。
@@ -162,7 +163,7 @@ async function cmdLogin(flags) {
   // --key：直接存已有金鑰（給 CI / 進階）
   if (flags.key) {
     if (!String(flags.key).startsWith('bnv_')) fail('key 格式不對（應以 bnv_ 開頭）。');
-    saveCfg({ url, key: flags.key });
+    saveCfg({ ...keepAdmin(), url, key: flags.key });
     const me = await api('/api/v1/me', { url, key: flags.key });
     console.log(`✓ 已登入：${me.email || me.uid}（餘額 ${me.credits} 點）  → ${CFG_FILE}`);
     return;
@@ -182,7 +183,10 @@ function openBrowser(u) {
   try { spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref(); } catch { /* 手動開；URL 已印在終端機 */ }
 }
 
-async function browserLogin(url) {
+/** 一般登入會整份重寫設定檔；後台登入（cfg.admin）要原樣留著，兩邊互不影響。 */
+const keepAdmin = () => { const a = loadCfg().admin; return a ? { admin: a } : {}; };
+
+async function browserLogin(url, { admin = false } = {}) {
   const verifier = b64url(randomBytes(32));
   const challenge = b64url(createHash('sha256').update(verifier).digest());
   const state = randomBytes(16).toString('hex');
@@ -212,7 +216,7 @@ async function browserLogin(url) {
 
   const authUrl = `${url}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(regData.client_id)}`
     + `&redirect_uri=${encodeURIComponent(redirect)}&code_challenge=${challenge}&code_challenge_method=S256`
-    + `&state=${state}&scope=${encodeURIComponent('image:generate account:read')}`;
+    + `&state=${state}&scope=${encodeURIComponent(admin ? 'admin' : 'image:generate account:read')}`;
   console.log('→ 正在開啟瀏覽器登入 Banaverse…\n  若沒自動開、或頁面報參數錯誤，請「整條」複製下面網址貼進瀏覽器：\n  ' + authUrl + '\n');
   openBrowser(authUrl);
 
@@ -224,9 +228,19 @@ async function browserLogin(url) {
   const tokData = await tok.json().catch(() => ({}));
   if (!tok.ok) fail(`授權失敗：${tokData.error_description || tokData.error || tok.status}`);
 
+  if (admin) {
+    const now = Date.now();
+    saveCfg({ ...loadCfg(), admin: {
+      url, clientId: regData.client_id, access: tokData.access_token, refresh: tokData.refresh_token,
+      expiresAt: now + (Number(tokData.expires_in) || 3600) * 1000, until: now + ADMIN_SESSION_MS,
+    } });
+    console.log(`✓ 已用管理員身分登入後台，${clock(now + ADMIN_SESSION_MS)} 前有效。  → ${CFG_FILE}`);
+    return;
+  }
   // 直接存 OAuth token（含 refresh 與這次註冊的 client_id——換 token 時要帶同一個）。
   // 先前這裡會再拿 token 去 /api/cli/keys 換一把長效金鑰，那條路已被伺服器刻意擋掉，見檔頭。
   saveCfg({
+    ...keepAdmin(),
     url,
     clientId: regData.client_id,
     access: tokData.access_token,
@@ -236,6 +250,164 @@ async function browserLogin(url) {
   const me = await api('/api/v1/me', { url, key: tokData.access_token });
   console.log(`✓ 已登入：${me.email || me.uid}（餘額 ${me.credits} 點）  → ${CFG_FILE}`);
 }
+
+// ── 後台（banaverse admin）────────────────────────────────────────────────
+// 讓 Claude 這類 agent 用指令管後台（2026-11-30）。分三級，擋的權威在伺服器（Banaverse 的 core/adminCliPolicy.ts）：
+//  · 讀：get，什麼都能讀。
+//  · 改得回來的設定：put／post，只限伺服器白名單（admin policy 列得出來）。一定要 --reason，
+//    預設只預覽（列出改了哪些欄位），加 --yes 才送出——agent 先給使用者看預覽，同意了再送。
+//  · 其餘（加扣點、停用帳號、匯入、寄信、發授權、配對、刪除）：CLI 不做，到後台網頁。
+// 每個請求伺服器都會記稽核紀錄（誰、何時、改了什麼、原因、改之前長怎樣），admin audit 看得到。
+const clock = (ms) => new Date(ms).toLocaleString('zh-TW', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+// Git Bash 會把「/ 開頭的參數」當成路徑改寫成 C:/Program Files/Git/api/…，打出去就變 404。
+// 這裡把它還原回 /api/…，使用者不用知道 MSYS_NO_PATHCONV 這種事。
+const apiPath = (p) => {
+  if (!p) fail('要給路徑，例：banaverse admin get /api/iam/users');
+  if (/^[A-Za-z]:[\\/]/.test(p)) {
+    const unix = p.replace(/\\/g, '/'), at = unix.indexOf('/api/');
+    if (at > 0) p = unix.slice(at);
+  }
+  return p.startsWith('/') ? p : '/api/' + p.replace(/^api\//, '');
+};
+
+async function adminFetch(path, { method = 'GET', body, url, reason = '', _retried = false } = {}) {
+  const key = await adminBearer(url, { force: _retried });
+  if (!key) fail('後台還沒登入，或已經超過 12 小時。先跑：banaverse admin login');
+  const headers = { Authorization: `Bearer ${key}` };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  // header 只能放 ASCII：中文原因編碼後送，伺服器會解回來。
+  if (reason) headers['X-Banaverse-Reason'] = encodeURIComponent(reason);
+  let res;
+  try { res = await fetch(url + path, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }); }
+  catch (e) { fail(`連不到 ${url}${path}（${e.message}）。`); }
+  if (res.status === 401 && !_retried) return adminFetch(path, { method, body, url, reason, _retried: true });
+  if (res.status === 401) fail('後台拒絕了這個請求：登入過期、帳號不是管理員，或這個動作只能在後台網頁做（banaverse admin policy 看 CLI 能改哪些）。');
+  return res;
+}
+
+/** 伺服器回錯時要講給人聽的那一句。路徑打錯時 Next.js 回的是整頁 HTML，直接印出來只是一坨標籤。 */
+function httpError(status, text, path) {
+  let d = null; try { d = JSON.parse(text); } catch { /* 不是 JSON */ }
+  if (d?.error) return `HTTP ${status}：${d.error}`;
+  if (status === 404) return `HTTP 404：沒有這個路徑 ${path}`;
+  return `HTTP ${status}：${/^\s*</.test(text) ? '伺服器回了一個網頁，不是資料' : text.slice(0, 300)}`;
+}
+
+async function adminJson(path, opts) {
+  const res = await adminFetch(path, opts);
+  const text = await res.text();
+  if (!res.ok) fail(httpError(res.status, text, path));
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+function readData(flags) {
+  if (flags.data === undefined) fail('要給內容：--data \'{"…"}\' 或 --data @檔案.json');
+  const raw = String(flags.data).startsWith('@') ? (() => { try { return readFileSync(String(flags.data).slice(1), 'utf8'); } catch (e) { fail(`讀不到 ${flags.data.slice(1)}（${e.message}）`); } })() : String(flags.data);
+  try { return JSON.parse(raw); } catch (e) { fail(`--data 不是合法的 JSON（${e.message}）`); }
+}
+
+/** 在 GET 回來的資料裡找 id（或 modelId）相同的那一份。 */
+function findById(tree, key, depth = 0) {
+  if (!tree || typeof tree !== 'object' || depth > 4) return null;
+  if (!Array.isArray(tree) && (tree.id === key || tree.modelId === key)) return tree;
+  for (const v of Object.values(tree)) { const hit = findById(v, key, depth + 1); if (hit) return hit; }
+  return null;
+}
+const show = (v) => { const s = v === undefined ? '（沒有）' : JSON.stringify(v); return s.length > 100 ? s.slice(0, 100) + '…' : s; };
+
+/** 預覽：抓現況、逐欄列出會變的地方。整份覆寫的端點（角色、定價）連「會被拿掉的欄位」也列，免得漏給一欄就把它洗掉。 */
+async function preview(path, body, url) {
+  const key = body?.modelId ?? body?.role?.id ?? body?.group?.id;
+  const next = body?.role ?? body?.group ?? body;
+  let cur = null;
+  if (key) {
+    const res = await adminFetch(path.split('?')[0], { url }).catch(() => null);
+    if (res?.ok) cur = findById(await res.json().catch(() => null), key);
+  }
+  if (!key || !cur) { console.log(key ? '原本沒有這一份，會新增：' : '會送出：'); console.log(JSON.stringify(body, null, 2)); return; }
+  const meta = new Set(['id', 'modelId', 'updatedAt', 'createdAt']);
+  const overwrite = /\/api\/iam\/(roles|pricing)$/.test(path.split('?')[0]);
+  const keys = [...new Set([...Object.keys(next), ...(overwrite ? Object.keys(cur) : [])])].filter((k) => !meta.has(k));
+  const changed = keys.filter((k) => JSON.stringify(cur[k]) !== JSON.stringify(next[k]));
+  if (!changed.length) { console.log('跟現在一模一樣，沒有任何變更。'); return; }
+  for (const k of changed) console.log(`  ${k}：${show(cur[k])} → ${k in next ? show(next[k]) : '（會被拿掉）'}`);
+}
+
+async function adminWrite(method, rawPath, flags, url) {
+  const path = apiPath(rawPath), bare = path.split('?')[0].replace(/\/+$/, '');
+  const policy = await adminJson('/api/admin/cli-policy', { url });
+  const w = policy.writes.find((x) => x.method === method && x.path === bare);
+  if (!w) fail(`CLI 不能做這個，請到後台網頁操作：${method} ${bare}\n  CLI 能改的只有：\n${policy.writes.map((x) => `    · ${x.what}（${x.method} ${x.path}）`).join('\n')}`);
+  const reason = String(flags.reason ?? '').trim();
+  if (!reason) fail('改設定一定要附原因：--reason "為什麼改"（會記在稽核紀錄）。');
+  if (reason.length > policy.reasonMax) fail(`原因最多 ${policy.reasonMax} 字。`);
+  const body = readData(flags);
+  console.log(`${w.what}（${method} ${bare}）`);
+  await preview(path, body, url);
+  if (!flags.yes) { console.log('\n只是預覽，還沒送出。確認沒問題再加 --yes。'); return; }
+  const d = await adminJson(path, { method, body, url, reason });
+  console.log('✓ 已送出' + (d && Object.keys(d).length > 1 ? '：' + JSON.stringify(d) : '。'));
+}
+
+async function cmdAdmin(pos, flags) {
+  const c = loadCfg();
+  const url = (flags.url || process.env.BANAVERSE_URL || c.admin?.url || c.url || DEFAULT_URL).replace(/\/$/, '');
+  const sub = pos[0];
+  switch (sub) {
+    case 'login': return browserLogin(url, { admin: true });
+    case 'logout': { const n = loadCfg(); delete n.admin; saveCfg(n); console.log('✓ 已登出後台（一般登入不受影響）。'); return; }
+    case 'whoami': {
+      const key = await adminBearer(url);
+      if (!key) fail('後台還沒登入，或已經超過 12 小時。先跑：banaverse admin login');
+      const res = await fetch(url + '/api/v1/me', { headers: { Authorization: `Bearer ${key}` } }).catch(() => null);
+      const me = res?.ok ? await res.json() : null;
+      console.log(`${me?.email || me?.uid || '（讀不到帳號）'}  後台登入到 ${clock(loadCfg().admin.until)}  ${url}`);
+      return;
+    }
+    case 'policy': {
+      const p = await adminJson('/api/admin/cli-policy', { url });
+      console.log('CLI 能改的設定（要 --reason，先預覽、加 --yes 才送出）：');
+      for (const w of p.writes) console.log(`  · ${w.what}：banaverse admin ${w.method.toLowerCase()} ${w.path} --data …`);
+      console.log('其餘寫入（加扣點、停用帳號、匯入、寄信、發授權、配對、刪除）只能在後台網頁做。');
+      return;
+    }
+    case 'audit': {
+      const q = new URLSearchParams({ limit: String(Number(flags.limit) || 30), ...(flags.via ? { via: String(flags.via) } : {}) });
+      const d = await adminJson('/api/admin/audit?' + q, { url });
+      if (!d.entries.length) { console.log('沒有紀錄。'); return; }
+      for (const e of d.entries) console.log(`${clock(e.at)}  ${e.via === 'cli' ? 'CLI ' : '網頁'}  ${e.actor}  ${e.method} ${e.path}${e.query || ''}  ${e.outcome === 'ok' ? '' : '［' + e.outcome + '］'}${e.reason ? '  原因：' + e.reason : ''}`);
+      return;
+    }
+    case 'get': {
+      const path = apiPath(pos[1]);
+      const res = await adminFetch(path, { url });
+      const type = res.headers.get('content-type') ?? '';
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!res.ok) fail(httpError(res.status, buf.toString('utf8'), path));
+      if (flags.out) { writeFileSync(pathResolve(flags.out), buf); console.log(`✓ 已存：${pathResolve(flags.out)}（${buf.length} bytes）`); return; }
+      if (type.includes('json')) { console.log(JSON.stringify(JSON.parse(buf.toString('utf8')), null, 2)); return; }
+      if (type.startsWith('text/')) { console.log(buf.toString('utf8')); return; }
+      fail(`回來的是檔案（${type || '未知格式'}），加 --out <檔名> 存下來。`);
+    }
+    case 'put': case 'post': return adminWrite(sub.toUpperCase(), pos[1], flags, url);
+    case 'delete': fail('刪除一律到後台網頁做，CLI 不開放。');
+    default: console.log(ADMIN_HELP); if (sub) process.exitCode = 1;
+  }
+}
+
+const ADMIN_HELP = `banaverse admin — 後台（只有管理員能登入）
+
+  banaverse admin login                              用管理員帳號登入後台（12 小時後要重新登入）
+  banaverse admin whoami                             目前登入的管理員與到期時間
+  banaverse admin get <路徑> [--out <檔名>]           讀後台資料，例：admin get /api/iam/users
+  banaverse admin put|post <路徑> --data <JSON|@檔案> --reason "為什麼改" [--yes]
+                                                     改設定。不加 --yes 只預覽（列出會變的欄位），加了才送出
+  banaverse admin policy                             CLI 能改哪些設定
+  banaverse admin audit [--via cli|web] [--limit N]  稽核紀錄（誰、何時、改了什麼、原因）
+  banaverse admin logout                             登出後台（一般登入不受影響）
+
+加扣點、停用帳號、匯入開戶、寄信、發授權、配對主機、刪除，只能在後台網頁做。
+每一個後台請求都會記在稽核紀錄。`;
 
 function cmdLogout() {
   clearCfg();
@@ -630,6 +802,7 @@ const HELP = `banaverse — Banaverse 生成 CLI（文字生成圖片／影片�
   banaverse tool <代號> --video <影片> …             用工具處理影片（影片去背、接成一支、轉比例）
   banaverse job <jobId> [--out <檔名>]              取回先前送出的影片、排隊中的圖片或 3D
   banaverse logout                                  清除本機設定
+  banaverse admin …                                 後台（管理員）：讀資料、改設定、稽核紀錄。說明：banaverse admin
 
 generate 選項：
   --video          生成影片（長任務，會自動輪詢到完成；預設 Veo 3.1 Lite）
@@ -683,6 +856,7 @@ async function main() {
     case 'job': return cmdJob(pos, flags);
     case 'tools': return cmdTools(flags);
     case 'tool': return cmdTool(pos, flags);
+    case 'admin': return cmdAdmin(pos, flags);
     case undefined: case 'help': case '--help': case '-h': console.log(HELP); return;
     default: console.error(`未知指令：${cmd}\n`); console.log(HELP); process.exitCode = 1;
   }
