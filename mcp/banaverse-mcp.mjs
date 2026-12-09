@@ -374,7 +374,16 @@ async function callTool(name, args) {
       });
       // 一版就照 generate_image 的樣子回（圖本體＋網址）；好幾版只給網址——四張內嵌圖動輒十幾 MB，client 會整段截掉。
       const ok = d.steps.filter((s) => s.ok);
-      if (d.steps.length === 1 && ok.length === 1 && !ok[0].async) return imageContent(ok[0], `用「${d.toolLabel}」完成`);
+      if (d.steps.length === 1 && ok.length === 1 && !ok[0].async) {
+        const r = imageContent(ok[0], `用「${d.toolLabel}」完成`);
+        // 拆圖層：上面那張是疊好的樣子，各層只給網址（一層 5～7MB，內嵌會被 client 截掉）；要檔案就用 banaverse tool layers 存下來。
+        const layers = ok[0].outputs;
+        if (layers?.length) {
+          r.content.push({ type: 'text', text: `拆成 ${layers.length} 層（由下往上，第 1 層是補好的背景、其餘是透明底的 PNG，疊回去就是上面那張）：\n`
+            + layers.map((o, i) => `${i + 1}. ${o.name}：${o.url}`).join('\n') });
+        }
+        return r;
+      }
       const lines = d.steps.map((s) => {
         if (!s.ok) return `「${s.step}」失敗：${s.error}`;
         if (s.async) return `「${s.step}」已送出，jobId：${s.jobId}（${s.credits ? `已扣 ${s.credits} 點` : '未扣點'}）——每隔約 ${d.out === 'video' ? 15 : 10} 秒用 banaverse_get_job 取件，不要重送。`;

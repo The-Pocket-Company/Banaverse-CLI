@@ -77,6 +77,8 @@ Some image models run on Banaverse's own GPUs and can queue. If the queue is lon
 
 **Local video size limit.** The CLI has to send local files inside the request, and one request to Banaverse can be at most 32 MB; base64 adds about a third, so local files in one call must total **about 23 MB or less**. Larger files are refused before anything is sent (nothing is charged) — compress or trim them, or pass a video URL Banaverse returned, which has no such limit.
 
+`layers` splits one image into separate layers with Nano Banana 3: a cleaned‑up background plus one transparent PNG per object, all the same size as the original, so stacking them gives back the image. It saves the stacked image as usual and each layer next to it (`…-00-背景.png` is the background, higher numbers sit on top). Its model is fixed and its price is shown when you run it; one run takes about 1–2 minutes.
+
 Background removal, video background removal, join, reframe, dub and subtitle run on Banaverse's RTX machines: if your company has its own machine they run there for free, otherwise on Banaverse's machine at the listed price. These tools are not in `banaverse models`; the actual charge is printed after submitting.
 
 ## Use it from your AI tools

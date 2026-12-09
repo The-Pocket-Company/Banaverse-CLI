@@ -609,6 +609,9 @@ async function cmdTool(pos, flags) {
   }
   const answer = toolAnswer(t, flags.answer);
 
+  // 模型固定、不在公開模型清單上的工具（拆圖層）：伺服器在工具清單上附了一次幾點（credits），照這個報價。
+  if (t.credits !== undefined) return runFixedTool({ url, key, t, flags, inputs, answer });
+
   // 機台上的處理工具（去背、影片去背、接成一支、轉比例）：模型不在公開的模型清單裡，也不是固定一顆——
   // 使用者的公司有自己的機台就用本地版（不扣點），否則用 Banaverse 那台（照價扣點），由伺服器挑。
   // 所以不報價、也不代挑模型：代挑會挑到清單第一個的本地版，沒有機台的帳號就被擋。
@@ -667,6 +670,14 @@ async function runEngineTool({ url, key, t, flags, inputs, audios, answer }) {
   });
 }
 
+/** 模型固定的工具（拆圖層：Nano Banana 3 一次把圖拆成好幾層）：價錢由工具清單給，模型不收 --model。 */
+async function runFixedTool({ url, key, t, flags, inputs, answer }) {
+  if (flags.model && !t.models.includes(flags.model)) fail(`「${t.label}」的模型固定是 ${t.models[0]}，不用給 --model。`);
+  if (!flags.yes && t.credits && !(await confirmSpend(`用「${t.label}」處理 ${inputs.length} 張圖，將花 ${t.credits} 點。`, ''))) return;
+  process.stderr.write(`⏳ ${t.label}中，通常 1–2 分鐘…\n`);
+  return runToolSteps({ url, key, t, flags, body: { tool: t.id, answer, images: inputs } });
+}
+
 /** 要花點數的動作先問一聲；不是終端機（agent 在跑）就請它確認後加 --yes。回 false＝使用者取消。 */
 async function confirmSpend(q, hint = '（或先 banaverse models 看價格）') {
   if (stdin.isTTY && stdout.isTTY) {
@@ -701,6 +712,15 @@ async function runToolSteps({ url, key, t, flags, body }) {
     const path = await saveResult(res, out, r.steps.length > 1 ? `${base}-${tag}` : base);
     saved++;
     console.log(`✓ ${name || t.label}（${spent(res.credits)}）→ ${path}`);
+    // 拆圖層：上面那個檔是疊好的樣子；各層存在旁邊，00 是補好的背景、數字越大越上層（透明底 PNG）。
+    if (res.outputs?.length) {
+      const stem = path.replace(/\.[a-z0-9]+$/i, '');
+      for (const [k, o] of res.outputs.entries()) {
+        const n = String(k).padStart(2, '0');
+        const p = await saveResult({ url: o.url, kind: 'image' }, `${stem}-${n}-${safeName(o.name) || 'layer'}.png`);
+        console.log(`   ${n} ${o.name} → ${p}`);
+      }
+    }
   }
   if (!saved) process.exitCode = 1;
 }

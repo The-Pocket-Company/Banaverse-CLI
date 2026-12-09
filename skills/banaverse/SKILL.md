@@ -60,6 +60,7 @@ your own prompt** — the result is more reliable and you don't spend tokens on 
   banaverse tool tryon --ref person.jpg --ref shirt.jpg --out tryon.png --yes
   banaverse tool background --ref product.jpg --answer "marble countertop" --yes
   banaverse tool resize --ref poster.png --answer "1:1、9:16" --yes   # one file per size
+  banaverse tool layers --ref poster.png --yes   # stacked image + one transparent PNG per layer (~1–2 min)
   banaverse tool join --video part1.mp4 --video part2.mp4 --yes
   banaverse tool reframe --video clip.mp4 --aspect 9:16 --fit blur --yes
   banaverse tool dub --video clip.mp4 --audio voiceover.mp3 --mix voice --yes
