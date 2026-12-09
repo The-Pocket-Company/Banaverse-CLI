@@ -224,6 +224,7 @@ const TOOLS = [
             + 'Banaverse 回傳過的音訊網址（例：banaverse_generate_audio 的成品），或 data:audio/…;base64,…。本機檔案與影片合計約 23 MB 以內。',
         },
         audioMix: { type: 'string', enum: ['replace', 'music', 'voice'], description: '配上聲音專用：replace＝換掉原音（預設）、music＝當背景音樂（原音為主）、voice＝當旁白（原音調小）。' },
+        psd: { type: 'boolean', description: '拆圖層專用：true＝另外組一份 PSD（各層照順序疊好，可直接用 Photoshop 開），回應多一個 PSD 網址；約 50MB、算進雲端空間，使用者要 PSD 才給。' },
         durationSec: { type: 'number', description: '影片去背專用：影片有幾秒（按秒計價）。本機 mp4／mov 不用給，這裡會自己讀；給 Banaverse 網址時請填，沒填照 5 秒算，影片比填的長會被退回（不扣點）並告訴你實際秒數。' },
         model: { type: 'string', description: '選填。不給就用工具預設的模型；要換就填同一類（圖片／影片）的模型 id。機台上的處理工具不用給，伺服器會挑（有自己的機台就用自己的）。' },
         aspectRatio: { type: 'string', description: '選填。只對只出一版的工具有效（多尺寸的比例就是答案本身）。轉比例：9:16、16:9、1:1（預設 9:16）。' },
@@ -367,7 +368,7 @@ async function callTool(name, args) {
         method: 'POST',
         body: {
           tool: args.tool, answer: args.answer, images: resolveImages(args.images), videos, audios: resolveAudios(args.audios),
-          model: args.model, aspectRatio: args.aspectRatio, fit: args.fit, imageSize: args.imageSize, audioMix: args.audioMix,
+          model: args.model, aspectRatio: args.aspectRatio, fit: args.fit, imageSize: args.imageSize, audioMix: args.audioMix, psd: args.psd,
           // 影片去背按秒計價：呼叫端沒給秒數、影片又是本機 mp4／mov，就照檔案讀出來的長度填。
           durationSec: args.durationSec ?? (args.tool === 'videocutout' && videos?.[0] ? ceilSec(mp4Seconds(videos[0])) : undefined),
         },
@@ -382,6 +383,8 @@ async function callTool(name, args) {
           r.content.push({ type: 'text', text: `拆成 ${layers.length} 層（由下往上，第 1 層是補好的背景、其餘是透明底的 PNG，疊回去就是上面那張）：\n`
             + layers.map((o, i) => `${i + 1}. ${o.name}：${o.url}`).join('\n') });
         }
+        if (ok[0].psd) r.content.push({ type: 'text', text: `PSD（各層照順序疊好，可直接用 Photoshop 開）：${ok[0].psd}` });
+        else if (ok[0].psdError) r.content.push({ type: 'text', text: ok[0].psdError });
         return r;
       }
       const lines = d.steps.map((s) => {

@@ -51,7 +51,7 @@ async function resolved(flags) {
 // 拼錯參數的代價不能是「扣了點才發現」。
 const VALUE_FLAGS = new Set(['url', 'key', 'model', 'aspect', 'size', 'out', 'label', 'seconds', 'ref', 'answer', 'fit', 'audio', 'mix', 'data', 'reason', 'limit', 'via']);
 const REPEATABLE = new Set(['ref', 'video', 'audio']); // 可重複給的旗標 → 收成陣列（多張參考圖、多段影片、聲音）
-const BOOL_FLAGS = new Set(['yes', 'video', 'help', 'h']);
+const BOOL_FLAGS = new Set(['yes', 'video', 'help', 'h', 'psd']);
 // --video 一個名字兩種意思：generate 的 --video 是「生成影片」（布林），tool 的 --video <檔案> 是要處理的影片（可重複）。
 // 照指令分開解析，不另取新名字：tool 的圖叫 --ref、影片叫 --video，跟 MCP 的 images／videos 對得上，最好記。
 function parse(argv, cmd) {
@@ -608,6 +608,7 @@ async function cmdTool(pos, flags) {
     fail(`「${t.label}」要 ${countOf(need)} ${need.unit}${t.slots ? `（照順序：${t.slots.join('、')}）` : ''}，這次給了 ${inputs.length} ${t.videos ? '段' : '張'}。\n${toolDetail(t)}`);
   }
   const answer = toolAnswer(t, flags.answer);
+  if (flags.psd && !t.psd) fail(`「${t.label}」不出 PSD；--psd 只有拆圖層能用。`);
 
   // 模型固定、不在公開模型清單上的工具（拆圖層）：伺服器在工具清單上附了一次幾點（credits），照這個報價。
   if (t.credits !== undefined) return runFixedTool({ url, key, t, flags, inputs, answer });
@@ -673,9 +674,9 @@ async function runEngineTool({ url, key, t, flags, inputs, audios, answer }) {
 /** 模型固定的工具（拆圖層：Nano Banana 3 一次把圖拆成好幾層）：價錢由工具清單給，模型不收 --model。 */
 async function runFixedTool({ url, key, t, flags, inputs, answer }) {
   if (flags.model && !t.models.includes(flags.model)) fail(`「${t.label}」的模型固定是 ${t.models[0]}，不用給 --model。`);
-  if (!flags.yes && t.credits && !(await confirmSpend(`用「${t.label}」處理 ${inputs.length} 張圖，將花 ${t.credits} 點。`, ''))) return;
+  if (!flags.yes && t.credits && !(await confirmSpend(`用「${t.label}」處理 ${inputs.length} 張圖，將花 ${t.credits} 點${flags.psd ? '（另外組一份 PSD，不另收點）' : ''}。`, ''))) return;
   process.stderr.write(`⏳ ${t.label}中，通常 1–2 分鐘…\n`);
-  return runToolSteps({ url, key, t, flags, body: { tool: t.id, answer, images: inputs } });
+  return runToolSteps({ url, key, t, flags, body: { tool: t.id, answer, images: inputs, ...(flags.psd ? { psd: true } : {}) } });
 }
 
 /** 要花點數的動作先問一聲；不是終端機（agent 在跑）就請它確認後加 --yes。回 false＝使用者取消。 */
@@ -721,6 +722,11 @@ async function runToolSteps({ url, key, t, flags, body }) {
         console.log(`   ${n} ${o.name} → ${p}`);
       }
     }
+    // --psd：伺服器組好的 PSD（各層照順序疊好）跟疊好的那張同名、副檔名 .psd。沒組成只是少這一份，各層已經存了。
+    if (res.psd) {
+      const p = await saveResult({ url: res.psd }, path.replace(/\.[a-z0-9]+$/i, '') + '.psd');
+      console.log(`   PSD → ${p}`);
+    } else if (res.psdError) console.error(`   ✗ ${res.psdError}`);
   }
   if (!saved) process.exitCode = 1;
 }
@@ -862,6 +868,7 @@ tool 選項：
   --answer "…"     工具要問的那一題（換背景＝換成什麼、多尺寸＝1:1、9:16）。選項題不給就用預設。
   --aspect <比例>  只出一版的工具才有效。轉比例：9:16（預設）／16:9／1:1。
   --fit <方式>     轉比例專用：blur＝完整保留、空的地方用模糊的同一段影片補滿（預設）；crop＝從中間裁切填滿。
+  --psd            拆圖層專用：另外存一份 PSD（各層照順序疊好，可直接用 Photoshop 開；約 50MB）。
   --model／--size／--seconds／--out／--yes  同 generate。好幾版的工具（多尺寸、系列圖）
                    每一版各扣一次點、各存一個檔（檔名帶上那一版的名字）。
   去背、影片去背、接成一支、轉比例在 Banaverse 機台上做：貴公司有自己的機台就不扣點，否則照價扣點。
